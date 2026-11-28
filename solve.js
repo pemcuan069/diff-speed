@@ -1,18 +1,12 @@
-// diff-speed: a faster drop-in for makefun-diff 1.0.0.
+// diff-speed v2: faster drop-in for makefun-diff 1.0.0.
 //
-// run(input) returns exactly what makefun-diff 1.0.0 returns for every
-// input, byte for byte. The speed comes from three changes to the house
-// baseline's search, none of which changes what it returns:
-//   1. Lines are interned to integer ids once, so every line comparison
-//      in the search is one integer compare, not a string compare.
-//   2. The greedy Myers search runs on flat typed arrays, keeping only
-//      the furthest point per diagonal — no object per path step, no
-//      linked list of components.
-//   3. The edit script is rebuilt by walking the recorded furthest
-//      points backwards, applying the reference's own rule (the deletion
-//      wins every tie, a move past either text's end is no candidate),
-//      so the script it returns is the reference's script.
-// The patch itself is built the way the reference builds it.
+// Same output as makefun-diff 1.0.0, byte for byte. Speed changes vs v1:
+//   1. The Myers trace starts tiny (256 entries) and grows by doubling,
+//      filling only the new part with -1. v1 allocated and filled 1M
+//      entries on every call, even when the edit distance was small.
+//   2. The diagonal lookups in the hot loops are inlined with the edge
+//      cases folded in (k == -d means no deletion, k == d means no
+//      insertion), so there is no helper call and no bounds check per step.
 
 /** The patch's first word. */
 const FORMAT = 'makefun-diff/1';
@@ -63,35 +57,26 @@ function tokenize(text, intern) {
 
 /**
  * The runs of the edit script of the middle slices a[alo..ahi) into
- * b[blo..bhi): [{ kind, count }], in order. The search is makefun-diff's
- * own greedy Myers search: for d = 0, 1, 2, ... and each diagonal
- * k = x - y, the furthest point a path of d edits reaches is one old line
- * past the furthest (d-1)-point on k - 1 (a deletion) or one new line past
- * the furthest (d-1)-point on k + 1 (an insertion), whichever lies further
- * into the old text, the deletion when both reach one point; a move past
- * the end of either text is no candidate; from that point the path follows
- * equal lines as far as they go. The first path to reach both ends is the
- * script, rebuilt here by walking the recorded furthest points backwards.
+ * b[blo..bhi): [{ kind, count }], in order. Greedy Myers search, same
+ * rule as makefun-diff: the deletion wins every tie, a move past either
+ * text's end is no candidate.
  */
 function editRuns(a, b, alo, ahi, blo, bhi) {
   const n = ahi - alo;
   const m = bhi - blo;
-  // The furthest x per diagonal, one slice per d: slice d lives at
+  // Furthest x per diagonal, one slice per d: slice d lives at
   // [d*d, (d+1)*(d+1)) with diagonal k at d*d + (k + d); -1 is no path.
-  let trace = new Int32Array(1 << 20);
+  // Starts small; grows by doubling, filling only the new part.
+  let trace = new Int32Array(256);
   trace.fill(-1);
   const ensureTrace = (need) => {
     if (need <= trace.length) return;
     let size = trace.length;
     while (size < need) size *= 2;
     const grown = new Int32Array(size);
-    grown.fill(-1);
+    grown.fill(-1, trace.length);
     grown.set(trace);
     trace = grown;
-  };
-  const at = (d, k) => {
-    if (k < -d || k > d) return -1;
-    return trace[d * d + (k + d)];
   };
 
   // d = 0: the path on diagonal 0, following equal lines as far as they go.
@@ -104,13 +89,19 @@ function editRuns(a, b, alo, ahi, blo, bhi) {
   let D = -1;
   for (let d = 1; d <= maxEdit; d++) {
     ensureTrace((d + 1) * (d + 1));
+    const prevBase = (d - 1) * (d - 1);
+    const prevD = d - 1;
+    const curBase = d * d;
     for (let k = -d; k <= d; k += 2) {
-      const down = at(d - 1, k - 1);
-      const right = at(d - 1, k + 1);
+      // down = furthest x on diagonal k-1 at d-1 (a deletion);
+      // right = furthest x on diagonal k+1 at d-1 (an insertion).
+      // k == -d has no k-1, k == d has no k+1.
+      const down = k === -d ? -1 : trace[prevBase + (k - 1 + prevD)];
+      const right = k === d ? -1 : trace[prevBase + (k + 1 + prevD)];
       const canRemove = down >= 0 && down < n;
       const canAdd = right >= 0 && right - k <= m;
       if (!canRemove && !canAdd) {
-        trace[d * d + (k + d)] = -1;
+        trace[curBase + (k + d)] = -1;
         continue;
       }
       let nx;
@@ -122,7 +113,7 @@ function editRuns(a, b, alo, ahi, blo, bhi) {
         nx++;
         y++;
       }
-      trace[d * d + (k + d)] = nx;
+      trace[curBase + (k + d)] = nx;
       if (nx >= n && y >= m) {
         D = d;
         break;
@@ -132,16 +123,15 @@ function editRuns(a, b, alo, ahi, blo, bhi) {
   }
   if (D < 0) throw new Error('makefun-diff: the search ended without reaching both ends');
 
-  // Walk the winning path backwards from (n, m), diagonal n - m. The
-  // snake of step d runs from the point right after its edit to the
-  // recorded furthest point, so its length is read off the trace, never
-  // re-scanned: the start of a snake is exactly where the edit put it.
+  // Walk the winning path backwards from (n, m), diagonal n - m.
   const rev = [];
   let cx = n;
   let ck = n - m;
   for (let d = D; d >= 1; d--) {
-    const down = at(d - 1, ck - 1);
-    const right = at(d - 1, ck + 1);
+    const prevBase = (d - 1) * (d - 1);
+    const prevD = d - 1;
+    const down = ck - 1 < -prevD ? -1 : trace[prevBase + (ck - 1 + prevD)];
+    const right = ck + 1 > prevD ? -1 : trace[prevBase + (ck + 1 + prevD)];
     const canRemove = down >= 0 && down < n;
     const canAdd = right >= 0 && right - ck <= m;
     let isDel;
